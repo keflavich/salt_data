@@ -5,15 +5,17 @@ ExoMol tables (*_rotational_transitions.ipac), following Ginsburg+2019
   * NaCl, Na37Cl: Cabezas+2016 (VizieR J/ApJ/825/150) calculated frequencies.
     Raw ExoMol (Barton) is low by ~1.3 (v0), 2.7 (v1), 4.3 (v2), 6.1 (v3) km/s near 230 GHz.
     CDMS agrees with Cabezas to <= 0.1 km/s.
-  * KCl, K37Cl, 41KCl: CDMS for v0/v1 (Splatalogue). CDMS has no v>=2; SLAIM has v2 only
+  * KCl, K37Cl, 41KCl, 41K37Cl: CDMS where listed (v0/v1; 41K37Cl CDMS has v0-15). CDMS has no
+    KCl/K37Cl/41KCl v>=2; SLAIM has v2 only
     to ~300-380 GHz, and Splatalogue line lists disagree by up to 0.3-0.9 km/s, so higher v
     use a v-ladder on the CDMS scale: offset(v,J) = offset(v-1,J) + step_v(J), with step_v
     from one list having both levels at that J (SLAIM v2-v1), else a linear-in-J fit to those
-    steps; v>=3 (no catalog) uses constant second difference, step_v = 2 step_{v-1} - step_{v-2}
-    (same scheme on NaCl v0-2 reproduces Cabezas to <=0.4 km/s through v6). The 2019 global (v, J) poly2d
+    steps; v>=3 (no catalog) takes step_v(J) from CDMS 41K37Cl (v0-15), whose v1/v2 steps match
+    the other isotopologues' measured steps to ~0.1 km/s. (Constant second difference in v,
+    which works for NaCl, drifts by up to 1.8 km/s at KCl v6 against CDMS 41K37Cl.) The 2019 global (v, J) poly2d
     errs by 1-2 km/s at v2 high J and v3, so it is only a last resort.
     Raw ExoMol is low by ~16.5 (v0), 18 (v1), 19 (v2), 19.5 (v3) km/s near 230 GHz.
-  * AlCl, AlF, NaF: ExoMol (Bernath) unchanged -- catalog offsets <= 0.6 km/s near 230 GHz,
+  * AlCl, Al37Cl, AlF, NaF: ExoMol (Bernath) unchanged -- catalog offsets <= 0.6 km/s near 230 GHz,
     and the polynomial fit is unstable for these species.
 
 Columns: species, vu, Ju, Jl, E_U [K], f_exomol [GHz], f_corr [GHz],
@@ -35,12 +37,16 @@ SD = "/orange/adamginsburg/salt/salt_data/"
 OUT = sys.argv[1] if len(sys.argv) > 1 else SD + "salt_freqs_corrected.ecsv"
 C = 299792.458
 FMIN, FMAX = 80.0, 1000.0
-VMAX = 6   # NaCl v4-6 from Cabezas; KCl v4-6 ladder-extrapolated (validated on NaCl: <=0.4 km/s)
+VMAX = 6   # NaCl v4-6 from Cabezas; KCl-family v>=3 via CDMS 41K37Cl step template
 SPECIES = [("NaCl", "23Na-35Cl", " NaCl", "35"), ("Na37Cl", "23Na-37Cl", " Na37Cl", "37"),
+           # 41K37Cl first: its CDMS entry (v0-15) is the v>=3 step template for the others
+           ("41K37Cl", "41K-37Cl", "41K37Cl", None),
            ("KCl", "39K-35Cl", " KCl", None), ("K37Cl", "39K-37Cl", " K37Cl", None),
            ("41KCl", "41K-35Cl", "41KCl", None), ("AlCl", "27Al-35Cl", " AlCl", None),
+           ("Al37Cl", "27Al-37Cl", " Al37Cl", None),
            ("AlF", "27Al-19F", " AlF", None), ("NaF", "23Na-19F", " NaF", None)]
-KEEP_EXOMOL = {"AlCl", "AlF", "NaF"}
+KEEP_EXOMOL = {"AlCl", "Al37Cl", "AlF", "NaF"}
+KCL_TEMPLATE_USERS = {"KCl", "K37Cl", "41KCl"}
 
 
 def load_exomol(fn):
@@ -101,12 +107,13 @@ def catalog_by_list(ex, chem):
     return cat, model
 
 
-def ladder_correct(ex, chem):
+def ladder_correct(ex, chem, template=None):
     """Offsets (km/s, catalog - ExoMol) on the CDMS scale.
     v0/v1: CDMS. Higher v (CDMS lacks v>=2): offset(v-1, J) + step_v(J), where step_v is
-    taken from one line list that has both v and v-1 at that J (SLAIM for v2), else from a
-    linear-in-J fit to those same-list steps; with no catalog data at v (v3),
-    step_v = 2 step_{v-1} - step_{v-2}, both from one list where possible."""
+    taken from one line list that has both v and v-1 at that J (SLAIM for v2), else (v>=3)
+    from `template` = {(v, J): step} measured in a sister isotopologue (CDMS 41K37Cl, v0-15),
+    else from a linear-in-J fit to same-list steps; last resort step_v = 2 step_{v-1} -
+    step_{v-2}. Returns f_corr, method, J-fits, and this species' CDMS steps {(v, J): step}."""
     cat, model = catalog_by_list(ex, chem)
     f_ex = np.array(ex["Frequency"], float)
     vu_a, ju_a = np.array(ex["vu"], int), np.array(ex["Ju"], int)
@@ -131,11 +138,23 @@ def ladder_correct(ex, chem):
         if len(jj) >= 3:
             fits[v] = np.polyfit(jj, dd, 1)
 
+    tfit = {}
+    if template:
+        for v in sorted({k[0] for k in template}):
+            jj = [J for (vv, J) in template if vv == v]
+            if len(jj) >= 3:
+                tfit[v] = np.polyfit(jj, [template[(v, J)] for J in jj], 1)
+
     def step(v, J):
         for lst in lists:
             x = pt(v, J, lst)
             if np.isfinite(x):
                 return x, f"ladder_{lst}"
+        if v >= 3 and template:
+            if (v, J) in template:
+                return template[(v, J)], "ladder_tmpl41K37Cl"
+            if v in tfit:
+                return np.polyval(tfit[v], J), "ladder_tmpl41K37Cl_Jfit"
         if v >= 2:
             for lst in lists:   # second difference from one list
                 a, b = pt(v - 1, J, lst), pt(v - 2, J, lst)
@@ -172,11 +191,18 @@ def ladder_correct(ex, chem):
                 fp = f_ex[i] + model(float(v), float(J))
                 off[i], method[i] = C * (fp - f_ex[i]) / fp, "poly2d"
     f_corr = f_ex / (1 - off / C)
-    return f_corr, method, fits
+    cdms_steps = {}
+    if "CDMS" in offl:
+        for (v, J), i in key.items():
+            b = key.get((v - 1, J))
+            if v >= 1 and b is not None and np.isfinite(offl["CDMS"][i]) and np.isfinite(offl["CDMS"][b]):
+                cdms_steps[(v, J)] = offl["CDMS"][i] - offl["CDMS"][b]
+    return f_corr, method, fits, cdms_steps
 
 
 rows = []
 cab = None
+kcl_template = None
 for sp, fn, chem, iso in SPECIES:
     ex = load_exomol(fn)
     f_ex = np.array(ex["Frequency"], float)
@@ -197,7 +223,10 @@ for sp, fn, chem, iso in SPECIES:
         method = np.full(len(ex), "exomol", dtype="U24")
         print(f"{sp}: ExoMol kept")
     else:
-        f_corr, method, fits = ladder_correct(ex, chem)
+        f_corr, method, fits, cdms_steps = ladder_correct(
+            ex, chem, template=kcl_template if sp in KCL_TEMPLATE_USERS else None)
+        if sp == "41K37Cl":
+            kcl_template = cdms_steps
         print(f"{sp}: methods " + ", ".join(f"{m}:{np.sum(method == m)}" for m in np.unique(method))
               + " | step fits @J30: " + ", ".join(f"v{v} {np.polyval(p, 30):+.2f}" for v, p in fits.items()))
     t = Table(dict(species=[sp] * len(ex), vu=ex["vu"], Ju=ex["Ju"], Jl=ex["Jl"], E_U=ex["E_U"],
